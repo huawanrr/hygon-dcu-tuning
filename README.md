@@ -1,76 +1,71 @@
 # 海光 DCU 算子优化 Skill · 从数学改写到上卡验证
 
-**分块大小、流水级数、访存布局都调过了，算子还是不够快。接下来，能不能让它少算一点？**
+**一个算子还能快多少，往往取决于你有没有必要算出那些中间结果。**
 
-这个 **Agent Skill** 帮你在海光 DCU 上开发和调优 HIP / Triton 算子。给编程助手一段前向代码、一份精度失败样例，或者一张性能时间线，它会从一个输出元素追到整次调用，帮你判断哪些运算可以合并，哪些状态必须保留，以及怎样设计实验验证收益。
+三个矩阵连乘，换个顺序，乘加次数可能相差 32 倍。做 Softmax 时，两个分块各自算得都对，合并后却可能给出错误的概率。同一个 MoE 层，处理同样多的 token，换一种专家分布，执行的行块数就可能多出一半。
 
-[让 Agent 开始工作](SKILL.md) · [数学优化方法](references/math-optimization.md) · [海光上卡指南](references/dcu.md) · [超算互联网排查](references/scnet.md)
+这个 Agent Skill 帮你从算子源码、数学公式或一份性能报告出发，找出能省掉的计算和读写，构造能推翻方案的反例，再到海光 DCU 上用 HIP / Triton 做同卡对测。**遇到仓库里没列过的算子，也可以从它的输入、输出和依赖关系开始。**
 
-## KDA 的数学优化，能省掉多少历史计算？
+[给 Agent 的入口](SKILL.md) · [数学优化方法](references/math-optimization.md) · [性能瓶颈诊断](references/bottleneck-analysis.md) · [海光上卡指南](references/dcu.md) · [超算互联网](references/scnet.md)
 
-以 **Kimi Delta Attention（KDA）** 为例。处理长序列时，当前块需要把键和查询投影到上一个块留下的状态上。假如后面只需要这个投影，我们能不能跳过一次完整状态的写回和重读？
+## 从公式里找优化机会
 
-把当前块的键和查询叠成矩阵 `Z`，要算的就是 `Z S_prev`。上一块传来的状态 `S_prev` 可以拆成两部分。
+先选一个最贵的中间量。谁会读它？读者需要完整张量，还是只需要一个和、一个最大值、一次投影？答案会把你带向不同的改写。
 
-- **刚写入的更新** `Rᵀ U`。其中 `R` 是经过衰减调整的键，`U` 是上一块算出的更新量。
-- **更早的历史** `D S_old`。对角矩阵 `D` 决定旧状态 `S_old` 的每个通道保留多少。
+| 问题 | 可尝试的改写 | 最容易忽略的条件 |
+| --- | --- | --- |
+| 能换顺序吗？ | 比较矩阵链不同乘法顺序的计算量和中间矩阵大小 | 激活、量化和舍入会影响等价性 |
+| 能分块归约吗？ | Softmax 每块保留最大值与指数和，再合并统计量 | 写回每个概率时可能还得重读输入 |
+| 能复用结果吗？ | RMSNorm 每行共用一个均方根倒数 | 保留中间量会占用寄存器 |
+| 哪些块可以跳过？ | 因果注意力跳过完全遮住的块，分组乘跳过空组 | 边界块仍有有效元素，筛选也有成本 |
+| 能拆开递推吗？ | 把连续更新写成可组合的分段变换，尝试并行扫描 | 保持组合顺序，计入状态重建成本 |
 
-![KDA 投影分解。Z 乘上一块状态，等于相邻块更新的投影加上更早历史的投影。前者有一个 32×16 的中间矩阵，后者仍要保留。](assets/kda-projection.svg)
+### 四个小实验，先在 CPU 上把账算清
 
-当块长为 16，键维和值维都为 128 时，先算 `Z Rᵀ`，会得到一个 **32 × 16** 的小矩阵。可以试着把它留在寄存器里，接着乘 `U`，再测量省下的显存流量能否抵消新增计算。若调用者还需要完整末态，重建和写回也得计时。
-
-最容易误判的是右边的历史项。**换括号在实数域里成立，删掉一项就引入了近似。** 即使两项都保留，跨过一次 BF16 状态舍入也可能改变结果。
-
-### 用三组输入检验这个想法
-
-在下面的合成小矩阵里，完整展开与直接投影的误差始终为零。现在只保留相邻块更新，把绝对误差容限设为 `0.001`，看结果如何变化。
-
-| 历史保留比例 | 初态幅值 | 删去历史后的最大投影误差 | 判定 |
-| ---: | ---: | ---: | --- |
-| 1/4096 | 1 | 0.000244 | 该样例通过 |
-| 1/4096 | 16 | 0.003906 | 超差 |
-| 7/8 | 1 | 0.875000 | 超差 |
-
-前两行只改了初态幅值。**仅凭衰减足够强，无法决定历史能不能丢。** 如果你正在设计快速路径，这个反例可以直接变成一条回归测试。
-
-用 Python 3.9+ 标准库就能复现，无需 GPU。第一条实验比较两种衰减，第二条放大初态。
+仓库里的[离线实验](scripts/rewrite_demo.py)只用 Python 3.9+ 标准库。你可以替换维度、行宽和专家分布，观察原来的判断何时会反过来。
 
 ```bash
 git clone https://github.com/huawanrr/hygon-dcu-tuning.git
 cd hygon-dcu-tuning
-python3 scripts/history_demo.py
-python3 scripts/history_demo.py --decay 1/4096 --amplitude 16
+python3 scripts/rewrite_demo.py
 ```
 
-[实验源码](scripts/history_demo.py)用有理数计算，方便单独观察删项引入的误差。想继续看为什么某些方向上的记忆会保留很久、低秩近似何时失效，以及怎样只补算出错的段，可以读 [KDA 的几何解释与完整推导](references/kda-math.md)。
+**矩阵链 · 乘法顺序会改变工作量。** 给定 `A[1024,32]`、`B[32,1024]`、`C[1024,32]`，两种写法得到的结果形状相同。
 
-## 让 Agent 接手你的算子
+| 写法 | 中间矩阵 | 中间矩阵占用（BF16） | 标量乘加次数 |
+| --- | --- | ---: | ---: |
+| `(AB)C` | 1024 × 1024 | 2 MiB | 67,108,864 |
+| `A(BC)` | 32 × 32 | 2 KiB | 2,097,152 |
 
-把仓库放在编程助手能读取的位置，保留目录结构。让它先读根目录的 [SKILL.md](SKILL.md)，再提供你的算子入口、测试脚本和最关心的输入。没有卡时也能先做推导和实验设计。
+再运行 `python3 scripts/rewrite_demo.py --chain 32 1024 32 1024`，这次先算 `AB` 更省。32 倍是乘加次数之比。实际延迟还受矩阵形状、访存和并行度影响。
 
-> 读完 SKILL.md 后，帮我检查这个 KDA 前向。现在时间主要花在跨块状态更新上。请写出保留全部历史的等价改写，标明哪一步会跨过 BF16 舍入，再设计一个能让截断方案失败的输入。先不要上卡。
+**Softmax · 局部正确，合并后仍可能出错。** 把 `[0, 0, ln 3, ln 3]` 切成两块。各块单独归一化都会得到 `[0.5, 0.5]`。若给两块相同权重，会得到四个 0.25，行和依然为 1。把两块的指数和换算到共同的最大值下，才会得到 `[0.125, 0.125, 0.375, 0.375]`。这也是为什么只检查行和会漏掉错误。
 
-如果已经有可用的海光 DCU，可以接着问。
+**残差加法与 RMSNorm · 少搬多少字节？** 一行 4096 个 BF16 元素，若残差和只供归一化使用，融合最多能省下中间张量的一写一读，共 16 KiB。如果调用方还要返回残差和，就得保留写回，最多省 8 KiB。换一个输出约定，收益预算就减半了。
 
-> 用同一批输入交错测试原版和候选。分别测无异常、少量补算、全部回退，把检查、排队和修正都算进完整前向。告诉我哪类输入值得切换，哪类应保留原版。
+**MoE 与 Group-GEMM · 平均值藏起了尾块。** 每个专家独立分块，每块 8 行。`[8,8,8,8]` 和 `[29,2,1,0]` 都有 32 行，前者需要 4 块，后者需要 6 块。先统计真正执行的块数，再决定要不要为长组和短组分别选择分块。
 
-一份有用的[优化报告](assets/report-template.md)应该能让你做出决定。它会列出改动的数学条件、首个超差位置、两版耗时、峰值空间和最差退步。没有实测的数据会标明待验证。
+## 如何交给 Agent 处理自己的算子
 
-## 换一个算子，先查什么？
+让编程助手读取仓库根目录的 [SKILL.md](SKILL.md)，保留同级文件夹。给出实际入口、关键形状、精度要求和现有基线。还没有设备时，可以先这样问。
 
-| 你遇到的现象 | 可以先做的实验 |
+> 从我的前向代码里选出最贵的两个中间量，列出它们的形状、读写次数和所有消费者。试着改写公式，对比改写前后的计算量与临时空间。指出哪些地方会改变舍入顺序，给我一个能让候选失败的小输入。
+
+有了可用的海光 DCU，再让 Agent 验证最有希望的一项。
+
+> 先确认两版都通过精度检查，再用相同输入轮换先后顺序做完整前向对测。覆盖常见形状、尾块和极端分布。把重排、分派、同步和回退都算进去，说明哪些输入值得切换，哪些应该保留原版。
+
+交付时看三件事。**公式里省掉了什么，设备上实际省了多少，在哪些输入上会失效。** 可直接使用[优化报告模板](assets/report-template.md)记录条件和证据。
+
+## 按问题深入
+
+| 你手上的问题 | 推荐阅读 |
 | --- | --- |
-| [Group-GEMM](references/operators/gemm.md) 小组很多，矩阵核利用率低 | 比较有效乘加和填充工作量，再试按组长分桶。空组和跨片边界单独验写回。 |
-| [MoE](references/operators/moe.md) 平均每个专家的 token 数相同，耗时却差很多 | 固定总量，切换均匀和偏斜路由，检查分派是否跟随当次输入。 |
-| [FLA / Flash-KDA](references/operators/fla.md) 短序列正确，跨块后开始漂移 | 保持前缀和初态相同，逐块比较首次出现差异的投影与状态。 |
-| [Softmax](references/operators/reduction.md) 长行需要反复读入 | 合并分块最大值与指数和，再核对最终写回需要保留或重读的数据。 |
-| [RMSNorm](references/operators/normalization.md) 融合后反而变慢 | 对比整行缓存与二次读取，检查寄存器溢出以及残差是否还要返回。 |
-| [逐元素与转置](references/operators/elementwise.md) 只有部分切片出错 | 固定形状，只改首地址偏移和行跨度，检查向量对齐与尾部掩码。 |
+| 第一次接触某个算子，想定位关键路径 | [拆解一次调用](references/optimization-workflow.md) · [Roofline](references/roofline.md) · [显存与访存](references/memory-optimization.md) |
+| 稠密乘、分组乘、专家路由和负载偏斜 | [GEMM](references/operators/gemm.md) · [MoE](references/operators/moe.md) · [分块与流水](references/tiling-and-pipeline.md) |
+| 归约、归一化、广播和布局转换 | [Softmax](references/operators/reduction.md) · [RMSNorm / LayerNorm](references/operators/normalization.md) · [逐元素与转置](references/operators/elementwise.md) |
+| 状态递推、低秩结构和历史截断 | [FLA](references/operators/fla.md) · [KDA 矩阵推导与反例](references/kda-math.md) |
+| 融合后退步，或换了设备就变慢 | [融合判断](references/fusion.md) · [性能采样](references/profiling.md) · [自动调优](references/autotuning.md) |
+| 跑分变快，但不确定能否采用 | [精度诊断](references/precision.md) · [配对计时](rules/benchmarking.md) · [回退规则](rules/optimization-loop.md) |
 
-## 从纸面推导走到设备实测
-
-- **先估收益。** 用 [Roofline](references/roofline.md) 和[峰值空间估算](references/memory-optimization.md)算清当前方案的成本。改了算法，重新计算工作量和访存量。
-- **再看实际发射。** 在[海光 DCU 环境](references/dcu.md)核对架构、wave、LDS 和编译产物，用[性能采样](references/profiling.md)检查候选是否真的改变了关键路径。
-- **最后决定是否保留。** 按[正确性](rules/correctness.md)、[配对计时](rules/benchmarking.md)和[回退规则](rules/optimization-loop.md)复核。单个核节省的时间可能被重排、临时分配和同步抵消。
-
-仓库提供 [8 个 Python 工具](references/tools.md)和三个可运行的 PyTorch 示例，分别演示 [GEMM](examples/gemm/guide.md)、[RMSNorm](examples/rmsnorm/guide.md) 和 [Softmax](examples/softmax/guide.md)。示例默认运行在 CPU。海光实测需要匹配的 DTK 环境和 HIP 版 PyTorch，具体收益以你的输入和完整前向为准。
+[工具说明](references/tools.md)提供独立脚本和项目接入方法。另有 [GEMM](examples/gemm/guide.md)、[RMSNorm](examples/rmsnorm/guide.md)、[Softmax](examples/softmax/guide.md) 三个 PyTorch 示例，默认使用 CPU。数学推导与离线实验可跨平台使用。海光上卡步骤需要匹配的 DTK 环境与 HIP 版 PyTorch。

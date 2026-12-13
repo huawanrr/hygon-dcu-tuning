@@ -2,6 +2,19 @@
 
 所有命令都从技能根目录运行。示例使用 Python 3.9+ 的语法，PyTorch 示例还需所选框架支持该 Python 版本。工具通过命令行或普通 Python 函数接收输入，不接受任意代码字符串。先用合成数据确认流程，再替换为已审查的本地调用。
 
+## 无需设备的数学实验
+
+在技能根目录执行以下命令。四段结果依次是矩阵链成本、分块 Softmax 合并、残差归一化的最大可省字节，以及按组向上取整的行块数。
+
+```bash
+python3 scripts/rewrite_demo.py
+python3 scripts/rewrite_demo.py --chain 32 1024 32 1024 --width 8192 --groups 0 1 31 0 --tile 8
+```
+
+`--chain M K N P` 对应 A[M,K]、B[K,N]、C[N,P]。两次运行应分别偏向先算 BC 和先算 AB。中间量和残差按 BF16 计算。`--width` 指每行的元素数。`--groups` 接受各组行数，允许空组。`--tile` 为每块行数。第二条命令应得到 5 个行块、8 个填充位置。Softmax 使用固定反例演示概率之和正确却分配错误的情况。
+
+状态递推另有 `python3 scripts/history_demo.py`，用于比较完整展开和截断历史的误差。所有这些结果均为合成算例。
+
 ## 软件与硬件
 
 ```bash
