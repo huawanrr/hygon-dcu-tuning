@@ -1,71 +1,70 @@
-# 海光 DCU 算子优化 Skill · 从数学改写到上卡验证
+# 海光 DCU 算子优化 Skill
 
-**一个算子还能快多少，往往取决于你有没有必要算出那些中间结果。**
+**从数学公式里找出可以省掉的计算，再用海光 DCU 验证实际收益。**
 
-三个矩阵连乘，换个顺序，乘加次数可能相差 32 倍。做 Softmax 时，两个分块各自算得都对，合并后却可能给出错误的概率。同一个 MoE 层，处理同样多的 token，换一种专家分布，执行的行块数就可能多出一半。
+把算子源码、数学公式或性能日志交给编程助手，它可以帮你分析瓶颈、改写算法、优化 HIP / Triton 实现，并检查精度和性能。适用于矩阵乘、归约、归一化、注意力、MoE 等场景，也可以从一个新算子的输入输出开始分析。
 
-这个 Agent Skill 帮你从算子源码、数学公式或一份性能报告出发，找出能省掉的计算和读写，构造能推翻方案的反例，再到海光 DCU 上用 HIP / Triton 做同卡对测。**遇到仓库里没列过的算子，也可以从它的输入、输出和依赖关系开始。**
+## 功能介绍
 
-[给 Agent 的入口](SKILL.md) · [数学优化方法](references/math-optimization.md) · [性能瓶颈诊断](references/bottleneck-analysis.md) · [海光上卡指南](references/dcu.md) · [超算互联网](references/scnet.md)
+| 功能 | 能帮你做什么 |
+| --- | --- |
+| **[数学优化](references/math-optimization.md)** | 调整矩阵运算顺序，合并分块归约，复用重复计算，利用稀疏结构减少无效工作。标出等价条件、舍入变化和近似误差。 |
+| [瓶颈定位](references/bottleneck-analysis.md) | 从完整前向追踪核函数、显存读写和同步等待，判断优先优化哪一步。 |
+| [内核调优](references/dcu.md) | 根据设备资源和输入形状选择分块、流水深度与访存布局，判断何时融合或拆分算子。 |
+| [精度排查](references/precision.md) | 从首个超差元素回溯，定位低精度舍入、尾块越界、空组或状态更新问题。 |
+| [性能对测](references/tools.md) | 在同卡、同输入下比较原版和候选，报告加速比、显存开销、退步的输入形状和回退建议。 |
+| [平台排障](references/scnet.md) | 排查超算互联网 SCNet 上的 SSH 断线、设备不可见、镜像空间不足及重启后的任务恢复问题。 |
 
-## 从公式里找优化机会
+## 安装与启动
 
-先选一个最贵的中间量。谁会读它？读者需要完整张量，还是只需要一个和、一个最大值、一次投影？答案会把你带向不同的改写。
+以 Codex 为例。Skill 由编程助手加载，**无需单独启动服务**。只分析公式、源码或已有日志时，无需 DCU。
 
-| 问题 | 可尝试的改写 | 最容易忽略的条件 |
-| --- | --- | --- |
-| 能换顺序吗？ | 比较矩阵链不同乘法顺序的计算量和中间矩阵大小 | 激活、量化和舍入会影响等价性 |
-| 能分块归约吗？ | Softmax 每块保留最大值与指数和，再合并统计量 | 写回每个概率时可能还得重读输入 |
-| 能复用结果吗？ | RMSNorm 每行共用一个均方根倒数 | 保留中间量会占用寄存器 |
-| 哪些块可以跳过？ | 因果注意力跳过完全遮住的块，分组乘跳过空组 | 边界块仍有有效元素，筛选也有成本 |
-| 能拆开递推吗？ | 把连续更新写成可组合的分段变换，尝试并行扫描 | 保持组合顺序，计入状态重建成本 |
+### 1. 在算子项目里安装
 
-### 四个小实验，先在 CPU 上把账算清
-
-仓库里的[离线实验](scripts/rewrite_demo.py)只用 Python 3.9+ 标准库。你可以替换维度、行宽和专家分布，观察原来的判断何时会反过来。
+在**你要优化的项目根目录**打开终端。安装好 Git 后，运行下面的命令，把 Skill 放进当前项目的技能目录。
 
 ```bash
-git clone https://github.com/huawanrr/hygon-dcu-tuning.git
-cd hygon-dcu-tuning
-python3 scripts/rewrite_demo.py
+git clone https://github.com/huawanrr/hygon-dcu-tuning.git .agents/skills/hygon-dcu-tuning
 ```
 
-**矩阵链 · 乘法顺序会改变工作量。** 给定 `A[1024,32]`、`B[32,1024]`、`C[1024,32]`，两种写法得到的结果形状相同。
+### 2. 启动 Codex
 
-| 写法 | 中间矩阵 | 中间矩阵占用（BF16） | 标量乘加次数 |
-| --- | --- | ---: | ---: |
-| `(AB)C` | 1024 × 1024 | 2 MiB | 67,108,864 |
-| `A(BC)` | 32 × 32 | 2 KiB | 2,097,152 |
+**桌面端**打开刚才的算子项目，新建对话。保持项目根目录作为工作目录，方便助手读取源码。
 
-再运行 `python3 scripts/rewrite_demo.py --chain 32 1024 32 1024`，这次先算 `AB` 更省。32 倍是乘加次数之比。实际延迟还受矩阵形状、访存和并行度影响。
+**命令行**用户在同一终端运行以下命令。
 
-**Softmax · 局部正确，合并后仍可能出错。** 把 `[0, 0, ln 3, ln 3]` 切成两块。各块单独归一化都会得到 `[0.5, 0.5]`。若给两块相同权重，会得到四个 0.25，行和依然为 1。把两块的指数和换算到共同的最大值下，才会得到 `[0.125, 0.125, 0.375, 0.375]`。这也是为什么只检查行和会漏掉错误。
+```bash
+codex
+```
 
-**残差加法与 RMSNorm · 少搬多少字节？** 一行 4096 个 BF16 元素，若残差和只供归一化使用，融合最多能省下中间张量的一写一读，共 16 KiB。如果调用方还要返回残差和，就得保留写回，最多省 8 KiB。换一个输出约定，收益预算就减半了。
+### 3. 在对话里调用 Skill
 
-**MoE 与 Group-GEMM · 平均值藏起了尾块。** 每个专家独立分块，每块 8 行。`[8,8,8,8]` 和 `[29,2,1,0]` 都有 32 行，前者需要 4 块，后者需要 6 块。先统计真正执行的块数，再决定要不要为长组和短组分别选择分块。
+把下面这段话发给 Codex。`$hygon-dcu-tuning` 是对话中的技能名。
 
-## 如何交给 Agent 处理自己的算子
+```text
+$hygon-dcu-tuning 帮我读当前项目的算子入口和参考实现。
+先从数学上分析哪些中间结果可以省掉，再指出可能的精度风险。
+先给优化建议，不改代码，也不上卡。
+```
 
-让编程助手读取仓库根目录的 [SKILL.md](SKILL.md)，保留同级文件夹。给出实际入口、关键形状、精度要求和现有基线。还没有设备时，可以先这样问。
+CLI 中可以输入 `/skills` 查看列表。如果找不到技能，检查当前项目下是否有 `.agents/skills/hygon-dcu-tuning/SKILL.md`，再重启 Codex。跨项目安装方式见 [Codex 官方指南](https://developers.openai.com/codex/skills/)。
 
-> 从我的前向代码里选出最贵的两个中间量，列出它们的形状、读写次数和所有消费者。试着改写公式，对比改写前后的计算量与临时空间。指出哪些地方会改变舍入顺序，给我一个能让候选失败的小输入。
+使用其他编程助手时，可以让它直接读取 [SKILL.md](SKILL.md) 并按需打开同级目录中的资料。
 
-有了可用的海光 DCU，再让 Agent 验证最有希望的一项。
+## 怎么用
 
-> 先确认两版都通过精度检查，再用相同输入轮换先后顺序做完整前向对测。覆盖常见形状、尾块和极端分布。把重排、分派、同步和回退都算进去，说明哪些输入值得切换，哪些应该保留原版。
+选一条发给编程助手。项目中有多个算子时，补上目标文件、入口函数、输入形状和精度要求。
 
-交付时看三件事。**公式里省掉了什么，设备上实际省了多少，在哪些输入上会失效。** 可直接使用[优化报告模板](assets/report-template.md)记录条件和证据。
+**想优化实现**
 
-## 按问题深入
+> $hygon-dcu-tuning 读当前算子的前向代码。保留原实现，选择最有希望减少计算或显存读写的一处改动，写出候选版本并说明适用条件。
 
-| 你手上的问题 | 推荐阅读 |
-| --- | --- |
-| 第一次接触某个算子，想定位关键路径 | [拆解一次调用](references/optimization-workflow.md) · [Roofline](references/roofline.md) · [显存与访存](references/memory-optimization.md) |
-| 稠密乘、分组乘、专家路由和负载偏斜 | [GEMM](references/operators/gemm.md) · [MoE](references/operators/moe.md) · [分块与流水](references/tiling-and-pipeline.md) |
-| 归约、归一化、广播和布局转换 | [Softmax](references/operators/reduction.md) · [RMSNorm / LayerNorm](references/operators/normalization.md) · [逐元素与转置](references/operators/elementwise.md) |
-| 状态递推、低秩结构和历史截断 | [FLA](references/operators/fla.md) · [KDA 矩阵推导与反例](references/kda-math.md) |
-| 融合后退步，或换了设备就变慢 | [融合判断](references/fusion.md) · [性能采样](references/profiling.md) · [自动调优](references/autotuning.md) |
-| 跑分变快，但不确定能否采用 | [精度诊断](references/precision.md) · [配对计时](rules/benchmarking.md) · [回退规则](rules/optimization-loop.md) |
+**想排查精度**
 
-[工具说明](references/tools.md)提供独立脚本和项目接入方法。另有 [GEMM](examples/gemm/guide.md)、[RMSNorm](examples/rmsnorm/guide.md)、[Softmax](examples/softmax/guide.md) 三个 PyTorch 示例，默认使用 CPU。数学推导与离线实验可跨平台使用。海光上卡步骤需要匹配的 DTK 环境与 HIP 版 PyTorch。
+> $hygon-dcu-tuning 结合我提供的失败日志和参考实现，找到首个超差元素，沿数据流定位第一次出现差异的位置。
+
+**已有海光 DCU，想验证性能**
+
+> $hygon-dcu-tuning 使用项目现有的测试入口，先检查两版精度，再在同一张卡上比较完整前向。按输入形状列出耗时、显存峰值和回退建议。
+
+上卡前请让编程助手连接到已获授权的 Linux DCU 环境。按项目准备匹配的 DTK、HIP 版 PyTorch 或 Triton。详见[设备检查与运行指南](references/dcu.md)。

@@ -15,6 +15,14 @@ suggested_sig: ai
 
 # 海光 DCU 算子开发与性能优化助手
 
+## 功能与调用
+
+支持数学改写、性能瓶颈定位、HIP / Triton 实现优化、精度排查、同卡性能对测，以及超算互联网环境恢复。由编程助手按需加载，无需启动独立服务。
+
+安装到 Codex 后，在算子项目中打开对话，输入 `$hygon-dcu-tuning` 并说明任务。例如“分析当前算子的计算量与访存，找出可以省掉的中间结果，先不改代码”。其他助手可直接读取本文件，按下方链接选择需要的资料。
+
+## 接手一个新算子
+
 拿到任意算子的公式、源码或性能轨迹，先沿一个输出元素逆向追踪计算，再扩大到整行、一个块和完整调用。找出最贵的中间量，说明它由谁产生、谁会读取、是否需要完整保留。即使算子名称不在目录里，也能按下列结构选择实验。
 
 ## 从计算结构选择数学改写
@@ -53,30 +61,7 @@ suggested_sig: ai
 
 若瓶颈来自算法本身，先写出完整代数改写，保留反馈项和所有输出。分开检查实数恒等、目标精度的舍入顺序与任务允许的误差。只有用户契约允许时才考虑近似。对照原版和新算法的端到端成本，重新估算参照。
 
-在技能根目录运行 `python3 scripts/rewrite_demo.py`，比较矩阵链乘加次数、分块 Softmax 的概率、RMSNorm 融合的读写预算与分组填充。用 `--chain 32 1024 32 1024` 验证更省乘加的顺序发生翻转。示例计算的是数学结果与成本模型，性能需要单独实测。
-
-处理状态递推时可继续读 [KDA 的矩阵与几何推导](references/kda-math.md)，运行[有理数实验](scripts/history_demo.py)区分矩阵重新结合与删除历史项。
-
-## 不用卡也能试
-
-以下命令在技能根目录运行。离线工具用 Python 3.9+ 标准库，无需联网。Windows 可将 `python3` 换成可用的 Python 3 解释器。
-
-用户问“均匀和偏斜路由都切到新版吗？”用[合成数据](examples/pairs.csv)分别统计。
-
-```bash
-python3 scripts/compare.py examples/pairs.csv
-python3 -B scripts/report.py examples/pairs.csv --source synthetic
-```
-
-第一条预期输出如下。
-
-```text
-case pairs base_ms candidate_ms speedup median_saved_ms wins
-balanced 3 10.000 10.500 0.952x -0.500 0/3
-skewed 3 12.000 9.000 1.333x 3.000 3/3
-```
-
-两列耗时各取中位数，加速比为基线中位数除以候选中位数。逐对相减后再取中位数得到节省时间。示例中均匀组保留基线，偏斜组值得扩大复测。这些合成数字不能证明硬件收益。
+状态递推可参考 [KDA 的矩阵与几何推导](references/kda-math.md)和[历史项误差检查](scripts/history_demo.py)。需要独立调用脚本时，按[工具用法](references/tools.md)在技能根目录运行，准备 Python 3.9+。计时输入格式见[配对 CSV](examples/pairs.csv)，合成数据只用于说明格式。
 
 ## 随包工具与运行条件
 
