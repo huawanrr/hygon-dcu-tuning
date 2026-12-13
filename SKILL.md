@@ -2,6 +2,8 @@
 name: hygon-dcu-tuning
 description: 从数学改写到海光 Hygon DCU 实测的算子优化助手。面对新算子、调参接近上限、融合后变慢或低精度超差时，从数据依赖推导如何减少运算、访存与同步，设计反例并复测完整前向。覆盖矩阵乘、归约、归一化、注意力、专家路由和状态递推等场景。通用推导和离线工具可跨平台使用，提供海光 HIP、Triton 与超算互联网 SCNet 实操指导。
 version: 1.3.0
+author: huawanrr
+contributor_type: personal
 os_support:
   - 通用
 tags:
