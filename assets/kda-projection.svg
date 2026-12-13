@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 274" width="960" height="274" role="img" aria-labelledby="title desc">
+  <title id="title">KDA 跨块投影的矩阵分解</title>
+  <desc id="desc">Z S_prev 等于 (Z Rᵀ) U 加上 (Z D) S_old。矩阵的高和宽分别对应行数和列数。D、R、U 均来自上一块。</desc>
+  <defs>
+    <pattern id="grid" width="16" height="16" patternUnits="userSpaceOnUse">
+      <path d="M 0 16 V 0 H 16" stroke="#fff" stroke-width="1.6" fill="none" opacity=".65"/>
+    </pattern>
+    <g id="square"><rect width="128" height="128" rx="3"/><rect width="128" height="128" fill="url(#grid)"/></g>
+    <g id="project"><rect width="128" height="32" rx="2"/><rect width="128" height="32" fill="url(#grid)"/></g>
+  </defs>
+  <rect width="960" height="274" rx="12" fill="#f6f8fa"/>
+  <g text-anchor="middle" font-family="system-ui, 'Microsoft YaHei', sans-serif" fill="#233445">
+    <g font-size="20" font-weight="600">
+      <text x="166" y="34">当前块所需的投影</text>
+      <text x="483" y="34" fill="#086455">相邻块的更新</text>
+      <text x="790" y="34" fill="#924914">更早的历史</text>
+    </g>
+    <g font-size="21" font-family="Georgia, 'Times New Roman', serif" font-style="italic">
+      <text x="86" y="72">Z</text><text x="246" y="72">S<tspan font-size="15" dy="4">prev</tspan></text>
+      <text x="406" y="72">Z Rᵀ</text><text x="526" y="72">U</text>
+      <text x="710" y="72">Z D</text><text x="870" y="72">S<tspan font-size="15" dy="4">old</tspan></text>
+    </g>
+    <g fill="#8095aa">
+      <use href="#project" x="22" y="136"/>
+      <use href="#square" x="182" y="88"/>
+    </g>
+    <g fill="#239481">
+      <rect x="398" y="136" width="16" height="32" rx="2"/>
+      <path d="M398 152h16" stroke="#fff"/>
+      <rect x="462" y="144" width="128" height="16" rx="2"/>
+      <rect width="128" height="16" fill="url(#grid)" transform="translate(462 144)"/>
+    </g>
+    <g fill="#d69250">
+      <use href="#project" x="646" y="136"/>
+      <use href="#square" x="806" y="88"/>
+    </g>
+    <g font-size="24" fill="#4d6477">
+      <text x="166" y="159">×</text><text x="437" y="159">×</text><text x="790" y="159">×</text>
+      <text x="346" y="162" font-size="34">=</text><text x="618" y="162" font-size="34">+</text>
+    </g>
+    <g font-size="18">
+      <text x="86" y="251">32 × 128</text><text x="246" y="251">128 × 128</text>
+      <text x="406" y="251" fill="#086455" font-weight="700">32 × 16</text><text x="526" y="251">16 × 128</text>
+      <text x="710" y="251">32 × 128</text><text x="870" y="251">128 × 128</text>
+    </g>
+  </g>
+</svg>
