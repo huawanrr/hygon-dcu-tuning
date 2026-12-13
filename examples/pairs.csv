@@ -1,0 +1,7 @@
+case,pair,base_ms,candidate_ms
+balanced,1,10,10.5
+balanced,2,9,9.5
+balanced,3,11,11.4
+skewed,1,12,9
+skewed,2,11,8
+skewed,3,13,9.5
